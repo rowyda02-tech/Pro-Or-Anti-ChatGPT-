@@ -1,0 +1,342 @@
+!pip install praw
+
+import praw
+import requests
+import pandas as pd
+import json
+from datetime import datetime
+import networkx as nx
+import matplotlib.pyplot as plt
+from google.colab import drive
+from nltk.sentiment.vader import SentimentIntensityAnalyzer
+import nltk
+import re
+from nltk.corpus import stopwords
+from nltk.tokenize import word_tokenize
+import matplotlib.colors as mcolors
+
+# Download NLTK resources
+nltk.download('vader_lexicon')
+nltk.download('punkt')
+nltk.download('stopwords')
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+#To access the Json file, please change the path of the file containing the credetials for to use the reddit API
+with open("/content/drive/MyDrive/projectWSNA/redditCredentials.json", "r") as f:
+    credentials = json.load(f)
+
+reddit = praw.Reddit(client_id=credentials['CLIENT_ID'],
+                     client_secret=credentials['SECRET_TOKEN'],
+                     password=credentials['PASSWORD'],
+                     user_agent='Tutorial by /user/SMA202324',
+                     username=credentials['USERNAME'],
+                     check_for_async=False)
+
+subreddit_name = 'ArtificialInteligence'
+
+keywords = 'ChatGPT'
+
+#Collection of the reddit submission
+submissions_data = []
+
+for submission in reddit.subreddit(subreddit_name).search(keywords, limit=100):
+    submission_data = {
+        'author': '',
+        'comments': submission.comments,
+        'created_utc': submission.created_utc,
+        'id': submission.id,
+        'name': submission.name,
+        'num_comments': submission.num_comments,
+        'selftext': '',
+        'subreddit': submission.subreddit,
+        'title': submission.title,
+    }
+
+
+    try:
+        submission_data['author'] = submission.author
+    except AttributeError:
+        pass
+
+    try:
+        submission_data['selftext'] = submission.selftext
+    except AttributeError:
+        pass
+
+    submissions_data.append(submission_data)
+
+print(submissions_data)
+
+#Transforming the submission into a dataframe
+df= pd.DataFrame(submissions_data)
+
+df
+
+#Convert the 'created_utc' column from timestamps to datetime objects
+df['created_utc'] = df['created_utc'].apply(lambda x: datetime.fromtimestamp(x))
+
+#Sort rows based on 'created_utc' values
+df= df.sort_values(by=['created_utc']).reset_index(drop=True)
+
+#Combine 'title' and 'selftext' into a new 'text' column; use 'title' only if 'selftext' is NaN
+df['text'] = df.apply(lambda row: row['title'] + row['selftext'] if pd.notna(row['selftext']) else row['title'], axis=1)
+
+def extract_ids(comment_list):
+    l= []
+    for comment in comment_list:
+      l.append(str(comment))
+    return l
+
+df['comments_str'] = df['comments'].apply(extract_ids)
+
+#Ensure that 'comments_str' column exists and is not empty or an empty list
+df = df[df['comments_str'].apply(lambda x: bool(x))]
+
+#Reset index after filtering
+df = df.reset_index(drop=True)
+
+df
+
+Here we extract iteratively comments and their replies from a DataFrame of posts, creating a new DataFrame `comments_df` with structured data including post and comment details. It handles limitations on comment depth and excludes comments from 'AutoModerator' and '[deleted]'.
+
+def get_author_and_text(comment):
+    if hasattr(comment, 'author') and comment.author:
+        author_name = comment.author.name
+        if author_name.lower() in ['automoderator', '[deleted]']:
+            return None, None, None
+        else:
+            return author_name, comment.body, comment.depth
+    else:
+        return None, None, None
+
+#Function to get all replies iteratively with text
+def get_all_replies_with_text_iteratively(comment, limit):
+    stack = [(comment, 0)]  # (current_comment, depth)
+    collected_replies = []
+
+    while stack and len(collected_replies) < limit:
+        current_comment, depth = stack.pop()
+
+        if depth > 0:
+            continue
+
+        #Extract body, author, and text from the PRAW Comment object
+        author_name, text, depth = get_author_and_text(current_comment)
+
+        if author_name and text:  # Filter out comments with AutoModerator or unknown authors
+            collected_replies.append({
+                'comment_author': author_name,
+                'comment_text': text,
+                'depth': depth
+            })
+
+    return collected_replies
+
+#Extraction of all replies iteratively with text
+def extract_all_replies_with_text_iteratively(comment_list, limit):
+    all_replies = []
+    for comment in comment_list:
+        if len(all_replies) >= limit:
+            break
+        all_replies.extend(get_all_replies_with_text_iteratively(comment, limit))
+    return all_replies
+
+#Creation of a new DataFrame with four columns: post_author, post_text, comment_author, comment_text
+reply_limit = 20
+rows = []
+
+for idx, row in df.iterrows():
+    post_author = row['author']
+    post_text = row['text']
+    comments = row['comments']
+    comment_authors_texts = extract_all_replies_with_text_iteratively(comments, reply_limit)
+
+    for comment in comment_authors_texts:
+        rows.append({
+            'post_author': post_author,
+            'post_text': post_text,
+            'comment_author': comment['comment_author'],
+            'comment_text': comment['comment_text'],
+            'depth': comment['depth']
+        })
+
+comments_df = pd.DataFrame(rows)
+comments_df['post_author'] = comments_df['post_author'].apply(lambda x: str(x))
+
+comments_df.post_author.unique()
+
+comments_df
+
+#Creating a graph with authors being the nodes and the edges indicating to whose post the author are commenting to
+#Submission nodes are coloured in green while the comments are being coloured in blue
+
+G = nx.DiGraph()
+
+for idx, row in comments_df.iterrows():
+    post_author = row['post_author']
+    comment_author = row['comment_author']
+    depth = row['depth']
+
+    #dealing with automoderator and unknown nodes
+    if comment_author in ["AutoModerator", "Unknown"]:
+        continue
+
+    if post_author not in G: #making sure the authors are not being duplicated
+        G.add_node(post_author, color='lightgreen' if depth == 0 else 'lightblue', depth=depth)
+    if comment_author not in G: #making sure the authors are not being duplicated
+        G.add_node(comment_author, color='lightblue', depth=depth)
+    G.add_edge(comment_author, post_author)
+
+for node in G.nodes:
+    if 'color' not in G.nodes[node]:
+        G.nodes[node]['color'] = 'gray'
+
+colors = [G.nodes[n]['color'] for n in G.nodes]
+
+#plot the graph
+plt.figure(figsize=(13, 13))
+pos = nx.spring_layout(G)
+nx.draw(G, pos, with_labels=False, node_color=colors, node_size=100, font_size=8, edge_color='lightgray')
+plt.show()
+
+G["SouthCape"]
+
+dict_deg = {}
+for n in G.nodes():
+  dict_deg[n] = G.degree[n]
+
+dict_deg
+
+scc = list(nx.strongly_connected_components(G))
+scc
+
+wcc = list(nx.weakly_connected_components(G))
+wcc
+
+#extracting and sorting betweeness centrality of the graph
+bt_cen = nx.betweenness_centrality(G)
+bt_cen2= pd.DataFrame(bt_cen.items())
+bt_cen2.sort_values(by=1, ascending=False).head()
+
+#extracting and sorting degree centrality of the graph
+dg_cen = nx.degree_centrality(G)
+dg_cen2= pd.DataFrame(dg_cen.items())
+dg_cen2.sort_values(by=1, ascending=False).head()
+
+#extracting and sorting closeness centrality of the graph
+cl_cen = nx.closeness_centrality(G)
+cl_cen2= pd.DataFrame(cl_cen.items())
+cl_cen2.sort_values(by=1, ascending=False).head()
+
+sid = SentimentIntensityAnalyzer()
+
+#Definition of a function for text preprocessing
+def clean_text(text):
+    text = text.lower()
+    text = re.sub(r'[^\w\s]', '', text)
+    tokens = word_tokenize(text)
+    stop_words = set(stopwords.words('english'))
+    tokens = [word for word in tokens if word not in stop_words]
+    cleaned_text = ' '.join(tokens)
+    return cleaned_text
+
+# Apply the clean_text function to post_text and comment_text
+comments_df['clean_post_text'] = comments_df['post_text'].apply(clean_text)
+comments_df['clean_comment_text'] = comments_df['comment_text'].apply(clean_text)
+
+comments_df['post_sentiment'] = comments_df['clean_post_text'].apply(lambda text: sid.polarity_scores(text)['compound'])
+comments_df['comment_sentiment'] = comments_df['clean_comment_text'].apply(lambda text: sid.polarity_scores(text)['compound'])
+
+# Define thresholds for sentiment categorization
+def categorize_sentiment(score):
+    if score > 0.1:
+        return 'Pro AI'
+    elif score < -0.1:
+        return 'Anti AI'
+    else:
+        return 'Neutral'
+
+comments_df['post_sentiment_category'] = comments_df['post_sentiment'].apply(categorize_sentiment)
+comments_df['comment_sentiment_category'] = comments_df['comment_sentiment'].apply(categorize_sentiment)
+
+comments_df
+
+#Performing community detection with girvan newman
+c = list(nx.community.girvan_newman(G))
+c
+
+import matplotlib.colors as mcolors
+
+# Assign a unique color to each community in the graph and create a dictionary of node colors
+def create_community_node_colors(graph, communities):
+    number_of_colors = len(communities)
+    color_palette = list(mcolors.TABLEAU_COLORS.values())
+    if number_of_colors > len(color_palette):
+        color_palette = color_palette * (number_of_colors // len(color_palette) + 1)
+
+    node_colors = {}
+    for i, community in enumerate(communities):
+        for node in community:
+            node_colors[node] = color_palette[i]
+
+    return node_colors
+
+node_colors = create_community_node_colors(G, c[0])
+
+
+#Plotting the graph with different node colours, based on the community.
+for node, color in node_colors.items():
+    G.nodes[node]['color'] = color
+
+colors = [G.nodes[n]['color'] for n in G.nodes]
+
+plt.figure(figsize=(15, 15))
+nx.draw(G, pos, with_labels=False, node_color=colors, node_size=100, font_size=8, edge_color='lightgray')
+plt.show()
+
+sentiment_color_map = {
+    'Pro AI': 'lightgreen',
+    'Anti AI': 'lightcoral',
+    'Neutral': 'gray'
+}
+
+for idx, row in comments_df.iterrows():
+    post_author = row['post_author']
+    comment_author = row['comment_author']
+    post_sentiment_category = row['post_sentiment_category']
+    comment_sentiment_category = row['comment_sentiment_category']
+
+    if post_author in G:
+        G.nodes[post_author]['color'] = sentiment_color_map.get(post_sentiment_category, 'gray')
+    if comment_author in G:
+        G.nodes[comment_author]['color'] = sentiment_color_map.get(comment_sentiment_category, 'gray')
+
+for node in G.nodes:
+    if 'color' not in G.nodes[node]:
+        G.nodes[node]['color'] = 'gray'
+
+colors = [G.nodes[n]['color'] for n in G.nodes]
+
+plt.figure(figsize=(15, 15))
+pos = nx.spring_layout(G)
+nx.draw(G, pos, with_labels=False, node_color=colors, node_size=100, font_size=8, edge_color='lightgray')
+plt.show()
+
+
+
+community_mapping = {}
+for i, community in enumerate(c[0]):
+    for member in community:
+        community_mapping[member] = i
+
+comments_df['community'] = comments_df['post_author'].apply(lambda author: community_mapping[author] if author in community_mapping else -1)
+
+# Aggregate sentiment categories by community
+community_sentiment_counts = comments_df.groupby('community').agg({
+    'post_sentiment_category': lambda x: x.value_counts().to_dict(),
+    'comment_sentiment_category': lambda x: x.value_counts().to_dict()
+}).reset_index()
+
+community_sentiment_counts
